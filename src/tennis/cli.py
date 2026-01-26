@@ -1,282 +1,573 @@
+"""
+T-OMA Command Line Interface.
+
+Usage:
+    python -m tennis.cli <command> [options]
+    
+Commands:
+    ingest          Load and normalize raw data
+    freeze          Create curated data snapshot
+    build-features  Compute features for modeling
+    train           Run walk-forward backtesting
+    stack           Train ensemble stacker
+    evaluate        Compute evaluation metrics
+    tune            Optuna hyperparameter search
+    check-leakage   Run leakage detection
+    info            Show project status
+"""
+from __future__ import annotations
+
 import typer
-from rich import print
-from .config import Settings, load_yaml
-from .data.ingest_sackmann import load_sackmann_matches
-from .data.ingest_tml import load_tml_stats
-from .data.ingest_tcb import load_tcb_markets
-from .data.xref import build_player_xref, build_tournament_xref
-from .data.merge_sources import merge_to_curated
-from .data.validate import run_checks
-from .data.ingest_matches import load
-from .data.ratings import update_elo
-from tennis.data.normalize import read_all_sackmann
-from .features.builders import add_basic_features, add_rolling_form, add_boxscore_lagged_features, finalize_features, make_symmetric
-from .eval.backtest import walk_forward
-import pandas as pd
+from typing import Optional, List
 from pathlib import Path
+from datetime import datetime, timezone
+import pandas as pd
 import numpy as np
-import json
 
-app = typer.Typer(add_completion=False)
+from rich.console import Console
+from rich.table import Table
+from rich.progress import Progress, SpinnerColumn, TextColumn
 
-@app.command()
-def build_features(asof: str = typer.Option(None, help="Cutoff date YYYY-MM-DD")):
-    cfg = load_yaml("configs/base.yaml")
-    cur_base = Path(f"data/processed/asof={asof}") if asof else None
-    if cur_base and (cur_base / "cur_matches.parquet").exists():
-        matches = pd.read_parquet(cur_base / "cur_matches.parquet")
-    else:
-        # fallback to synth
-        from .data.ingest_matches import load
-        matches = load("synth", tour=cfg.get("tour", "both"))
-
-    if asof:
-        matches = matches[matches["date"] <= pd.to_datetime(asof)]
-
-    # continue as before:
-    df = matches.rename(columns={"player_a_id":"player_a_id","player_b_id":"player_b_id"})
-    df["score"] = df.get("score","")
-    df["retirement"] = df.get("retirement",0)
-    df["match_id"] = df.get("match_key", df.index.astype(str))
-    df["tour"] = df["tour"]
-
-    # --- NEW: ensure A/B canonical columns exist (A = winner, B = loser) ---
-    if "player_a_id" not in df.columns or "player_b_id" not in df.columns:
-        # keep originals; just add A/B columns expected by feature/ratings code
-        df["player_a_id"] = df["winner_id"]
-        df["player_b_id"] = df["loser_id"]
-        # optional, helps downstream features if used
-        if "winner_name" in df.columns:
-            df["a_name"] = df["winner_name"]
-        if "loser_name" in df.columns:
-            df["b_name"] = df["loser_name"]
-
-    # types & minimal row hygiene for Elo and rolling features
-    df = df.dropna(subset=["player_a_id", "player_b_id", "surface", "date"])
-    df["player_a_id"] = df["player_a_id"].astype("int64", errors="ignore")
-    df["player_b_id"] = df["player_b_id"].astype("int64", errors="ignore")
-    # -----------------------------------------------------------------------
-
-    df = add_basic_features(df)
-    df = update_elo(df, k_base=32.0, surface_offset=40.0, decay_half_life_days=365)
-    df = add_rolling_form(df)
-    df = add_boxscore_lagged_features(df)
-    feats = finalize_features(df)
-    feats = make_symmetric(feats)
-    out = Path("data/processed/features.parquet")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    feats.to_parquet(out, index=False)
-    print(f"[green]Saved features -> {out}[/green]")
-
-@app.command()
-def train(folds: int = 3, models: str = "elo,gbdt", tour: str = "both"):
-    """
-    Train with rolling time-based validation and write OOF/backtest files.
-    Outputs:
-      - data/processed/oof_valid.csv
-      - data/processed/backtest_results.csv
-    """
-    # Load full feature set (don't slice here; walk_forward handles splits)
-    feats = pd.read_parquet("data/processed/features.parquet")
-
-    # Optional: keep this filter (walk_forward can also filter by 'tour', but double filtering is harmless)
-    if tour in ("ATP", "WTA"):
-        feats = feats[feats["tour"] == tour]
-
-    # Parse models into a simple list of names (e.g., ["elo","gbdt"])
-    models_list = [m.strip() for m in models.split(",") if m.strip()]
-
-    # Run rolling backtest; it will also write oof/backtest CSVs
-    info = walk_forward(features=feats, folds=folds, models=models_list, tour=tour, save_dir="data/processed")
-
-    # Optional: print where files were written
-    print(f"[green]Backtest complete. Results saved.[/green]")
-    print(f"OOF: {info['oof_path']}")
-    print(f"Summary: {info['summary_path']}")
+console = Console()
+app = typer.Typer(
+    name="t-oma",
+    help="T-OMA: Tennis Outcome Modeling Architect",
+    add_completion=False,
+)
 
 
-@app.command()
-def stack(since: str = "2018-01-01", use_market: bool = False):
-    from .ensemble.stacker import OOFStacker
-    oof = pd.read_csv("data/processed/oof_valid.csv", parse_dates=["date"])
-    min_d, max_d = oof["date"].min(), oof["date"].max()
-    oof = oof[oof["date"] >= pd.to_datetime(since)]
-    if oof.empty:
-        raise SystemExit(
-            f"No OOF rows on/after {since}. Available date range: {min_d.date()} → {max_d.date()}."
-        )
-    stk = OOFStacker(use_market=use_market)
-    stk.fit(oof)
-    # Save coefficients
-    import joblib, numpy as np
-    Path("data/processed").mkdir(parents=True, exist_ok=True)
-    joblib.dump(stk, "data/processed/stacker.joblib")
-    print("[green]Stacker trained and saved.[/green]")
+# ==================== PATHS ====================
 
-@app.command()
-def evaluate(since: str = "2018-01-01"):
-    import pandas as pd
-    from pathlib import Path
-    from datetime import datetime, timezone
-    from .eval.metrics import log_loss, brier, ece
-
-    def _df_as_text(df):
-        try:
-            return df.to_markdown(index=False)
-        except Exception:
-            return df.to_csv(index=False)
-
-    proc = Path("data/processed")
-    oof = pd.read_csv(proc / "oof_valid.csv", parse_dates=["date"])
-    oof = oof[oof["date"] >= pd.to_datetime(since)]
-
-    # --- Per-model metrics on the LONG oof (date, match_id, y_true, p, model, fold) ---
-    long_rows = []
-    for model_name, g in oof.groupby("model"):
-        yv = g["y_true"].to_numpy()
-        pv = g["p"].clip(1e-6, 1-1e-6).to_numpy()
-        long_rows.append({
-            "view": "long",
-            "model": model_name,
-            "n": int(len(g)),
-            "log_loss": float(log_loss(yv, pv)),
-            "brier": float(brier(yv, pv)),
-            "ece": float(ece(yv, pv)),
-        })
-    long_df = pd.DataFrame(long_rows)
-
-    # --- Try to build a WIDE view and compute mean-ensemble + per-model again (sanity) ---
-    wide = (
-        oof
-        .pivot_table(index=["date","match_id","y_true"], columns="model", values="p", aggfunc="first")
-        .reset_index()
-    )
-    pcols = [c for c in wide.columns if c not in ("date","match_id","y_true")]
-    wide_rows = []
-    if pcols:
-        # per-model (wide)
-        for c in pcols:
-            yv = wide["y_true"].to_numpy()
-            pv = wide[c].clip(1e-6, 1-1e-6).to_numpy()
-            wide_rows.append({
-                "view": "wide",
-                "model": c,
-                "n": int(len(wide)),
-                "log_loss": float(log_loss(yv, pv)),
-                "brier": float(brier(yv, pv)),
-                "ece": float(ece(yv, pv)),
-            })
-        # mean ensemble
-        ens = wide[pcols].mean(axis=1).clip(1e-6, 1-1e-6).to_numpy()
-        yv = wide["y_true"].to_numpy()
-        wide_rows.append({
-            "view": "wide",
-            "model": "mean_ensemble",
-            "n": int(len(wide)),
-            "log_loss": float(log_loss(yv, ens)),
-            "brier": float(brier(yv, ens)),
-            "ece": float(ece(yv, ens)),
-        })
-    wide_df = pd.DataFrame(wide_rows)
-
-    # --- Join + print a concise summary ---
-    metrics = pd.concat([long_df, wide_df], ignore_index=True) if not long_df.empty else wide_df
-    metrics_path = proc / "metrics_eval_since.csv"
-    if not metrics.empty:
-        metrics.to_csv(metrics_path, index=False)
-        print(metrics.sort_values(["view","log_loss"]))
-
-    # --- Append to devlog ---
-    devlog = proc / "devlog.md"
-    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-    with devlog.open("a", encoding="utf-8") as f:
-        f.write(f"## Evaluate @ {stamp} (since {since})\n\n")
-        if not metrics.empty:
-            f.write(_df_as_text(metrics.sort_values(["view","log_loss"])) + "\n\n")
-        else:
-            f.write("_no metrics_\n\n")
+def get_paths():
+    """Get project paths."""
+    return {
+        "data_dir": Path("data"),
+        "raw_dir": Path("data/raw"),
+        "processed_dir": Path("data/processed"),
+        "staging_dir": Path("data/processed/staging"),
+        "external_dir": Path("external"),
+    }
 
 
+# ==================== INGEST ====================
 
 @app.command()
 def ingest(
-    years: str = typer.Option("2013-2024", help="Year range like 2013-2024"),
-    atp: str = typer.Option(None, help="Path to Sackmann ATP"),
-    wta: str = typer.Option(None, help="Path to Sackmann WTA"),
-    tml: str = typer.Option(None, help="Path to TML-Database"),
-    tcb: str = typer.Option(None, help="Path to tennis-crystal-ball"),
+    years: str = typer.Option("2013-2024", help="Year range, e.g. '2013-2024' or '2020,2021,2022'"),
+    tour: str = typer.Option("both", help="Tour: 'atp', 'wta', or 'both'"),
 ):
-    cfg = load_yaml("configs/base.yaml")
-    y0, y1 = map(int, years.split("-"))
+    """
+    Ingest raw match data from external sources.
+    
+    Reads from external/tennis_atp and external/tennis_wta (Sackmann repos).
+    """
+    from tennis.data.normalize import build_staging_from_external
+    
+    paths = get_paths()
+    
+    # Parse years
+    if "-" in years:
+        start, end = years.split("-")
+        year_list = list(range(int(start), int(end) + 1))
+    else:
+        year_list = [int(y.strip()) for y in years.split(",")]
+    
+    console.print(f"[bold blue]Ingesting data for years: {year_list}[/bold blue]")
+    
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        console=console,
+    ) as progress:
+        task = progress.add_task("Reading and normalizing data...", total=None)
+        
+        matches = build_staging_from_external(
+            external_root=paths["external_dir"],
+            out_dir=paths["staging_dir"],
+        )
+        
+        progress.update(task, description="Done!")
+    
+    console.print(f"[green]✓ Ingested {len(matches):,} matches[/green]")
+    console.print(f"  Saved to: {paths['staging_dir']}")
+    
+    # Summary
+    if not matches.empty:
+        table = Table(title="Data Summary")
+        table.add_column("Metric")
+        table.add_column("Value")
+        
+        table.add_row("Total matches", f"{len(matches):,}")
+        table.add_row("Date range", f"{matches['date'].min().date()} to {matches['date'].max().date()}")
+        table.add_row("ATP matches", f"{(matches['tour'] == 'ATP').sum():,}")
+        table.add_row("WTA matches", f"{(matches['tour'] == 'WTA').sum():,}")
+        
+        console.print(table)
 
-    # Resolve sources (only Sackmann ATP/WTA are needed for normalized matches)
-    atp_dir = Path(atp or cfg["sources"]["sackmann_atp"])
-    wta_dir = Path(wta or cfg["sources"]["sackmann_wta"])
 
-    # Build one normalized matches table across ATP/WTA (+quals/chall/futures/ITF)
-    matches = read_all_sackmann(
-        atp_dir=atp_dir,
-        wta_dir=wta_dir,
-        include_quals_chall=True,
-        include_futures_itf=True,
-    )
-
-    # Filter to requested year range (by match date)
-    matches = matches[
-        (matches["date"].dt.year >= y0) & (matches["date"].dt.year <= y1)
-    ].copy()
-
-    outdir = Path("data/processed/staging")
-    outdir.mkdir(parents=True, exist_ok=True)
-
-    # Write the single, normalized staging file
-    matches.to_parquet(outdir / "stg_matches.parquet", index=False)
-
-    # (Optional) Write empty placeholders so older code that expects them won’t crash.
-    # They’re safe to keep; freeze will treat them as optional.
-    pd.DataFrame().to_parquet(outdir / "stg_tml_stats.parquet", index=False)
-    pd.DataFrame().to_parquet(outdir / "stg_tcb_markets.parquet", index=False)
-
-    print("[green]Staging complete.[/green]")
-
+# ==================== FREEZE ====================
 
 @app.command()
-def freeze(asof: str = typer.Option(..., help="YYYY-MM-DD")):
-    """Build crosswalks, merge sources, run validation, and freeze curated layers."""
-    stg = Path("data/processed/staging")
+def freeze(
+    asof: str = typer.Option(..., help="As-of date (YYYY-MM-DD)"),
+):
+    """
+    Create curated data snapshot as of a specific date.
+    
+    Generates cur_matches, cur_stats, cur_markets, and dimension tables.
+    """
+    from tennis.data.merge_sources import merge_to_curated
+    from tennis.data.xref import build_player_xref, build_tournament_xref
+    from tennis.data.ingest_tml import load_tml_stats
+    from tennis.data.ingest_tcb import load_tcb_markets
+    
+    paths = get_paths()
+    asof_date = pd.Timestamp(asof)
+    
+    console.print(f"[bold blue]Creating data freeze as of {asof}[/bold blue]")
+    
+    # Load staging data
+    stg_path = paths["staging_dir"] / "stg_matches.parquet"
+    if not stg_path.exists():
+        console.print("[red]Error: No staging data found. Run 'ingest' first.[/red]")
+        raise typer.Exit(1)
+    
+    sack = pd.read_parquet(stg_path)
+    sack = sack[sack["date"] <= asof_date]
+    
+    console.print(f"  Loaded {len(sack):,} matches from staging")
+    
+    # Load supplementary data if available
+    tml_path = paths["staging_dir"] / "stg_tml_stats.parquet"
+    tcb_path = paths["staging_dir"] / "stg_tcb_markets.parquet"
+    
+    tml = pd.read_parquet(tml_path) if tml_path.exists() else pd.DataFrame()
+    tcb = pd.read_parquet(tcb_path) if tcb_path.exists() else pd.DataFrame()
+    
+    # Build cross-references
+    player_xref = build_player_xref(sack, tml, tcb)
+    tourn_xref = build_tournament_xref(sack, tml, tcb)
+    
+    # Merge to curated
+    cur_matches, cur_stats, cur_markets = merge_to_curated(
+        sack, tml, tcb, player_xref, tourn_xref
+    )
+    
+    # Output directory
+    out_dir = paths["processed_dir"] / f"asof={asof}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    
+    # Save
+    cur_matches.to_parquet(out_dir / "cur_matches.parquet", index=False)
+    cur_stats.to_parquet(out_dir / "cur_stats.parquet", index=False)
+    cur_markets.to_parquet(out_dir / "cur_markets.parquet", index=False)
+    player_xref.to_parquet(out_dir / "dim_player.parquet", index=False)
+    tourn_xref.to_parquet(out_dir / "dim_tournament.parquet", index=False)
+    
+    console.print(f"[green]✓ Frozen {len(cur_matches):,} matches to {out_dir}[/green]")
 
-    # Single, normalized staging table (ATP+WTA+quals/chall/futures/ITF)
-    matches_df = pd.read_parquet(stg / "stg_matches.parquet")
 
-    # Backwards-compat aliases for downstream helper signatures
-    sack = matches_df
+# ==================== BUILD FEATURES ====================
 
-    # Optional extras (markets/stats from other repos). If missing, use empty frames.
-    t_tml = stg / "stg_tml_stats.parquet"
-    t_tcb = stg / "stg_tcb_markets.parquet"
-    tml_df = pd.read_parquet(t_tml) if t_tml.exists() else pd.DataFrame()
-    tcb_df = pd.read_parquet(t_tcb) if t_tcb.exists() else pd.DataFrame()
+@app.command("build-features")
+def build_features_cmd(
+    asof: str = typer.Option(..., help="As-of date"),
+    include_elo: bool = typer.Option(True, help="Include Elo features"),
+    include_form: bool = typer.Option(True, help="Include form features"),
+    include_serve: bool = typer.Option(True, help="Include serve stats"),
+    include_h2h: bool = typer.Option(True, help="Include head-to-head"),
+):
+    """
+    Build features for all matches.
+    """
+    from tennis.features.builders import build_features, convert_to_ab_orientation
+    
+    paths = get_paths()
+    asof_dir = paths["processed_dir"] / f"asof={asof}"
+    
+    if not asof_dir.exists():
+        console.print(f"[red]Error: No data for asof={asof}. Run 'freeze' first.[/red]")
+        raise typer.Exit(1)
+    
+    console.print(f"[bold blue]Building features for asof={asof}[/bold blue]")
+    
+    # Load curated matches
+    matches = pd.read_parquet(asof_dir / "cur_matches.parquet")
+    stats = pd.read_parquet(asof_dir / "cur_stats.parquet")
+    
+    # Merge stats
+    if not stats.empty and "match_key" in stats.columns:
+        matches = matches.merge(stats, on="match_key", how="left")
+    
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        console=console,
+    ) as progress:
+        task = progress.add_task("Computing features...", total=None)
+        
+        # Build features
+        df = build_features(
+            matches,
+            include_elo=include_elo,
+            include_form=include_form,
+            include_serve=include_serve,
+            include_h2h=include_h2h,
+        )
+        
+        # Convert to A/B orientation
+        df = convert_to_ab_orientation(df)
+        
+        progress.update(task, description="Done!")
+    
+    # Save
+    out_path = paths["processed_dir"] / "features.parquet"
+    df.to_parquet(out_path, index=False)
+    
+    console.print(f"[green]✓ Built {df.shape[1]} features for {len(df):,} matches[/green]")
+    console.print(f"  Saved to: {out_path}")
 
-    px = build_player_xref(sack, tml_df, tcb_df)
-    tx = build_tournament_xref(sack, tml_df, tcb_df)
-    cur_matches, cur_stats, cur_markets = merge_to_curated(sack, tml_df, tcb_df, px, tx)
 
-    issues = run_checks(cur_matches, cur_stats, cur_markets)
-    if issues:
-        qa_dir = Path("data/processed/qa"); qa_dir.mkdir(parents=True, exist_ok=True)
-        pd.DataFrame([issues]).to_json(qa_dir / f"issues_{asof}.json", orient="records", indent=2)
-        raise SystemExit(f"Validation failed: {issues}")
+# ==================== TRAIN ====================
 
-    base = Path(f"data/processed/asof={asof}")
-    base.mkdir(parents=True, exist_ok=True)
-    cur_matches.to_parquet(base / "cur_matches.parquet", index=False)
-    cur_stats.to_parquet(base / "cur_stats.parquet", index=False)
-    cur_markets.to_parquet(base / "cur_markets.parquet", index=False)
-    px.to_parquet(base / "dim_player.parquet", index=False)
-    tx.to_parquet(base / "dim_tournament.parquet", index=False)
-    print("[green]Freeze complete.[/green]")
+@app.command()
+def train(
+    folds: int = typer.Option(5, help="Number of validation folds"),
+    models: str = typer.Option("elo,gbdt", help="Models to train (comma-separated)"),
+    tour: str = typer.Option("both", help="Tour filter: 'atp', 'wta', or 'both'"),
+    tune: bool = typer.Option(False, help="Run Optuna tuning for GBDT"),
+):
+    """
+    Run walk-forward backtesting.
+    """
+    from tennis.models.registry import get_model
+    from tennis.eval.backtest import run_backtest, create_yearly_folds
+    from tennis.features.builders import get_feature_columns
+    
+    paths = get_paths()
+    
+    # Load features
+    feat_path = paths["processed_dir"] / "features.parquet"
+    if not feat_path.exists():
+        console.print("[red]Error: No features found. Run 'build-features' first.[/red]")
+        raise typer.Exit(1)
+    
+    console.print(f"[bold blue]Training with {folds} folds[/bold blue]")
+    
+    df = pd.read_parquet(feat_path)
+    
+    # Filter by tour
+    if tour.lower() == "atp":
+        df = df[df["tour"] == "ATP"]
+    elif tour.lower() == "wta":
+        df = df[df["tour"] == "WTA"]
+    
+    # Exclude retirements
+    if "retirement" in df.columns:
+        df = df[df["retirement"] == False]
+    
+    # Get feature columns (strict mode excludes potentially leaky features)
+    feature_cols = get_feature_columns(df, strict=True)
+    console.print(f"  Using {len(feature_cols)} features")
+    
+    # Show sample feature names
+    if len(feature_cols) > 10:
+        console.print(f"  Sample: {feature_cols[:5]} ... {feature_cols[-5:]}")
+    else:
+        console.print(f"  Features: {feature_cols}")
+    
+    # Create models
+    model_list = [m.strip() for m in models.split(",")]
+    model_dict = {}
+    
+    for m in model_list:
+        if m == "gbdt" and tune:
+            model_dict[m] = get_model(m, tune=True, tune_trials=30)
+        else:
+            model_dict[m] = get_model(m)
+    
+    console.print(f"  Models: {list(model_dict.keys())}")
+    
+    # Run backtest
+    result = run_backtest(
+        df=df,
+        models=model_dict,
+        feature_cols=feature_cols,
+        y_col="y",
+        date_col="date",
+        n_folds=folds,
+        yearly=True,
+        output_dir=paths["processed_dir"],
+        verbose=True,
+    )
+    
+    # Print results
+    console.print("\n[bold]Overall Metrics:[/bold]")
+    summary = result.to_summary_df()
+    console.print(summary.to_string(index=False))
+    
+    # Save fold metrics
+    fold_df = result.fold_metrics_df()
+    fold_df.to_csv(paths["processed_dir"] / "backtest_results.csv", index=False)
+    
+    # Append to devlog
+    _append_devlog(paths["processed_dir"], result, folds, model_list)
+    
+    console.print(f"\n[green]✓ Backtest complete[/green]")
 
 
+# ==================== STACK ====================
+
+@app.command()
+def stack(
+    since: str = typer.Option("2020-01-01", help="Use OOF predictions since this date"),
+    strategy: str = typer.Option("logistic", help="Stacking strategy"),
+):
+    """
+    Train ensemble stacker on out-of-fold predictions.
+    """
+    from tennis.ensemble.stacker import train_stacker
+    
+    paths = get_paths()
+    
+    oof_path = paths["processed_dir"] / "oof_valid.csv"
+    if not oof_path.exists():
+        console.print("[red]Error: No OOF predictions. Run 'train' first.[/red]")
+        raise typer.Exit(1)
+    
+    console.print(f"[bold blue]Training stacker (strategy={strategy})[/bold blue]")
+    
+    oof = pd.read_csv(oof_path, parse_dates=["date"])
+    
+    # Filter by date
+    since_date = pd.Timestamp(since)
+    oof = oof[oof["date"] >= since_date]
+    
+    # Find prediction columns
+    pred_cols = [c for c in oof.columns if c.startswith("p_")]
+    console.print(f"  Found {len(pred_cols)} model predictions: {pred_cols}")
+    
+    # Filter to non-null
+    valid_mask = oof[pred_cols].notna().all(axis=1)
+    oof = oof[valid_mask]
+    
+    console.print(f"  Using {len(oof):,} predictions since {since}")
+    
+    # Train stacker
+    stacker = train_stacker(
+        oof,
+        model_cols=pred_cols,
+        y_col="y",
+        strategy=strategy,
+        output_path=paths["processed_dir"] / "stacker.joblib",
+    )
+    
+    console.print(f"[green]✓ Stacker trained and saved[/green]")
+
+
+# ==================== EVALUATE ====================
+
+@app.command()
+def evaluate(
+    since: str = typer.Option("2020-01-01", help="Evaluate since this date"),
+):
+    """
+    Compute detailed evaluation metrics.
+    """
+    from tennis.eval.metrics import compute_all_metrics, compute_metrics_by_group
+    
+    paths = get_paths()
+    
+    oof_path = paths["processed_dir"] / "oof_valid.csv"
+    if not oof_path.exists():
+        console.print("[red]Error: No OOF predictions. Run 'train' first.[/red]")
+        raise typer.Exit(1)
+    
+    console.print(f"[bold blue]Evaluating predictions since {since}[/bold blue]")
+    
+    oof = pd.read_csv(oof_path, parse_dates=["date"])
+    oof = oof[oof["date"] >= pd.Timestamp(since)]
+    
+    pred_cols = [c for c in oof.columns if c.startswith("p_")]
+    
+    # Overall metrics
+    console.print("\n[bold]Overall Metrics:[/bold]")
+    
+    results = []
+    for col in pred_cols:
+        valid = oof[col].notna()
+        if valid.sum() == 0:
+            console.print(f"[yellow]Skipping {col} (no valid predictions)[/yellow]")
+            continue
+            
+        y = oof.loc[valid, "y"].values
+        p = oof.loc[valid, col].values
+        
+        m = compute_all_metrics(y, p)
+        results.append({"model": col.replace("p_", ""), **m.to_dict()})
+    
+    metrics_df = pd.DataFrame(results)
+    console.print(metrics_df.to_string(index=False))
+    
+    # Save
+    metrics_df.to_csv(paths["processed_dir"] / "metrics_eval_since.csv", index=False)
+    
+    console.print(f"\n[green]✓ Evaluation complete[/green]")
+
+
+# ==================== TUNE ====================
+
+@app.command()
+def tune(
+    n_trials: int = typer.Option(50, help="Number of Optuna trials"),
+    timeout: int = typer.Option(None, help="Timeout in seconds"),
+):
+    """
+    Run Optuna hyperparameter tuning for GBDT.
+    """
+    from tennis.models.gbdt_lgbm import LightGBMModel
+    from tennis.features.builders import get_feature_columns
+    
+    paths = get_paths()
+    
+    feat_path = paths["processed_dir"] / "features.parquet"
+    if not feat_path.exists():
+        console.print("[red]Error: No features found.[/red]")
+        raise typer.Exit(1)
+    
+    console.print(f"[bold blue]Running Optuna tuning ({n_trials} trials)[/bold blue]")
+    
+    df = pd.read_parquet(feat_path)
+    
+    # Filter and prepare
+    if "retirement" in df.columns:
+        df = df[df["retirement"] == False]
+    
+    feature_cols = get_feature_columns(df, strict=True)
+    console.print(f"  Using {len(feature_cols)} features")
+    
+    
+    X = df[feature_cols].values
+    y = df["y"].values
+    
+    X = np.nan_to_num(X, nan=0.0)
+    
+    # Create and tune model
+    model = LightGBMModel(tune=True, tune_trials=n_trials, tune_timeout=timeout)
+    model.fit(X, y)
+    
+    console.print("\n[bold]Best Parameters:[/bold]")
+    for k, v in model.best_params_.items():
+        console.print(f"  {k}: {v}")
+    
+    console.print(f"\n[green]✓ Tuning complete[/green]")
+
+
+# ==================== CHECK LEAKAGE ====================
+
+@app.command("check-leakage")
+def check_leakage():
+    """
+    Run leakage detection on feature data.
+    """
+    from tennis.utils.leakage_sentry import run_leakage_checks
+    
+    paths = get_paths()
+    
+    feat_path = paths["processed_dir"] / "features.parquet"
+    if not feat_path.exists():
+        console.print("[red]Error: No features found.[/red]")
+        raise typer.Exit(1)
+    
+    console.print("[bold blue]Running leakage checks...[/bold blue]")
+    
+    df = pd.read_parquet(feat_path)
+    
+    report = run_leakage_checks(df)
+    
+    console.print(str(report))
+    
+    if report.passed:
+        console.print("\n[green]✓ No leakage detected[/green]")
+    else:
+        console.print("\n[yellow]⚠ Potential leakage detected - review carefully[/yellow]")
+
+
+# ==================== INFO ====================
+
+@app.command()
+def info():
+    """
+    Show project status and data summary.
+    """
+    paths = get_paths()
+    
+    console.print("[bold blue]T-OMA Project Status[/bold blue]\n")
+    
+    # Check directories
+    table = Table(title="Data Directories")
+    table.add_column("Directory")
+    table.add_column("Status")
+    table.add_column("Details")
+    
+    for name, path in paths.items():
+        if path.exists():
+            if path.is_dir():
+                files = list(path.glob("*"))
+                status = f"✓ {len(files)} items"
+            else:
+                status = "✓ exists"
+            table.add_row(name, "[green]OK[/green]", status)
+        else:
+            table.add_row(name, "[red]Missing[/red]", "")
+    
+    console.print(table)
+    
+    # Check features
+    feat_path = paths["processed_dir"] / "features.parquet"
+    if feat_path.exists():
+        df = pd.read_parquet(feat_path)
+        console.print(f"\n[bold]Features:[/bold]")
+        console.print(f"  Rows: {len(df):,}")
+        console.print(f"  Columns: {df.shape[1]}")
+        console.print(f"  Date range: {df['date'].min().date()} to {df['date'].max().date()}")
+    
+    # Check OOF predictions
+    oof_path = paths["processed_dir"] / "oof_valid.csv"
+    if oof_path.exists():
+        oof = pd.read_csv(oof_path)
+        pred_cols = [c for c in oof.columns if c.startswith("p_")]
+        console.print(f"\n[bold]OOF Predictions:[/bold]")
+        console.print(f"  Rows: {len(oof):,}")
+        console.print(f"  Models: {[c.replace('p_', '') for c in pred_cols]}")
+
+
+# ==================== HELPERS ====================
+
+def _append_devlog(out_dir: Path, result, folds: int, models: List[str]):
+    """Append backtest results to devlog."""
+    devlog_path = out_dir / "devlog.md"
+    
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    
+    content = f"""
+## Backtest @ {timestamp}
+- folds: {folds}
+- models: {', '.join(models)}
+
+### Overall metrics
+{result.to_summary_df().to_csv(index=False)}
+
+### Per-fold metrics (first 10 shown)
+{result.fold_metrics_df().head(10).to_csv(index=False)}
+
+"""
+    
+    with open(devlog_path, "a") as f:
+        f.write(content)
+
+
+# ==================== MAIN ====================
 
 if __name__ == "__main__":
     app()

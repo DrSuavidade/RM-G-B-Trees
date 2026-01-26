@@ -1,18 +1,28 @@
-seed: 42
-data_dir: data
-processed_dir: data/processed
-raw_dir: data/raw
-tour: both  # 'atp' | 'wta' | 'both'
-include_market_features: false  # can toggle true later
-exclude_retirements: true
-surface_list: ["Hard", "Clay", "Grass"]
-indoor_flag: true
-calibrator: "auto"  # "auto" chooses isotonic vs platt by validation
+# T-OMA Base Configuration
+# Override via environment variables (TOMA_ prefix) or pass to CLI
 
-sources:
-  sackmann_atp: external/tennis_atp
-  sackmann_wta: external/tennis_wta
-  tml_db: external/TML-Database
-  tcb: external/tennis-crystal-ball
+# Data settings
+tour: both # 'atp', 'wta', or 'both'
+exclude_retirements: true # Exclude retirement matches from training
+include_market_features: false # Include betting odds as features
 
-use_markets_as_features: false
+# Elo settings
+elo_k_base: 32.0 # Base K-factor for Elo updates
+elo_initial: 1500.0 # Initial Elo rating for new players
+elo_decay_half_life: 365.0 # Days until inactive player rating decays to halfway
+elo_surface_blend: 0.7 # Weight for surface-specific Elo (vs overall)
+
+# Feature settings
+form_window_days: 30 # Days for recent form features
+serve_window: 10 # Matches for rolling serve statistics
+surface_window: 20 # Matches for surface form calculation
+
+# Model settings
+calibrator: platt # Calibration method: 'platt', 'isotonic', 'auto'
+early_stopping_rounds: 50 # Early stopping patience for GBDT
+
+# Cross-validation
+default_folds: 5 # Default number of walk-forward folds
+
+# Reproducibility
+seed: 42 # Random seed

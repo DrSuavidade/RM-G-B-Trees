@@ -1,14 +1,16 @@
 [build-system]
-requires = ["setuptools>=65", "wheel"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling"]
+build-backend = "hatchling.build"
 
 [project]
 name = "tennis-oma"
-version = "0.1.0"
+version = "0.3.0"
 description = "T-OMA: Tennis Outcome Modeling Architect — calibrated pre-match win probabilities with market-aware ensembling"
 readme = "README.md"
-authors = [{name="Afonso + T-OMA"}]
-requires-python = ">=3.12,<3.13"
+requires-python = ">=3.11,<3.13"
+authors = [
+    { name = "Afonso + T-OMA" }
+]
 dependencies = [
     "pandas>=2.2",
     "numpy>=1.26",
@@ -26,23 +28,49 @@ dependencies = [
     "joblib>=1.4",
     "tqdm>=4.66",
     "shap>=0.46",
-    "streamlit>=1.37"
+    "streamlit>=1.37",
+    "tabulate>=0.9",
+    "pyarrow>=15.0",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.2", "ruff>=0.5", "mypy>=1.11", "types-PyYAML"]
+dev = [
+    "pytest>=8.2",
+    "pytest-cov>=4.1",
+    "ruff>=0.5",
+    "mypy>=1.11",
+    "types-PyYAML",
+]
+fast = [
+    "numba>=0.60",
+]
+gpu = [
+    "lightgbm[gpu]>=4.3",
+]
+all = [
+    "tennis-oma[dev,fast,gpu]",
+]
 
-[tool.setuptools]
-package-dir = {"" = "src"}
+[project.scripts]
+t-oma = "tennis.cli:app"
 
-[tool.setuptools.packages.find]
-where = ["src"]
-include = ["tennis*"]
+[tool.hatch.build.targets.wheel]
+packages = ["src/tennis"]
 
 [tool.ruff]
 line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+ignore = ["E501"]
 
 [tool.mypy]
-python_version = "3.12"
+python_version = "3.11"
+warn_return_any = true
 warn_unused_ignores = true
-strict = false
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v --tb=short"

@@ -1,0 +1,22 @@
+Loading features...
+Training on 33 features...
+
+Quick Test Accuracy (2023+): 93.32%
+
+Top 10 Important Features (Gain):
+Feature                   Gain            Split     
+--------------------------------------------------
+b_streak                  4591781.70      200       
+a_streak                  4129376.92      200       
+b_elo                     137355.97       578       
+b_win_rate_30d            75986.13        231       
+a_win_rate_30d            65342.20        285       
+a_elo                     44251.09        516       
+b_wins_30d                9310.23         106       
+a_wins_30d                4080.40         80        
+b_h2h_wins                3677.37         36        
+b_h2h_rate                2460.99         7         
+
+OBSERVATION:
+Feature 'b_streak' contributes 50.5% of total model information.
+>> This is extremely suspicious. This feature is likely the leak.
